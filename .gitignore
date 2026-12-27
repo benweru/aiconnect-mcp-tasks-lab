@@ -1,0 +1,9 @@
+node_modules/
+dist/
+web/dist/
+worker/dist/
+.wrangler/
+.env
+.env.*
+*.log
+.DS_Store

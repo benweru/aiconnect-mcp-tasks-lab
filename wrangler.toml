@@ -1,0 +1,20 @@
+name = "aiconnect-mcp-tasks-lab"
+main = "worker/src/index.ts"
+compatibility_date = "2026-01-01"
+
+[assets]
+directory = "./web/dist"
+binding = "ASSETS"
+run_worker_first = ["/mcp", "/api/*"]
+
+[[durable_objects.bindings]]
+name = "MCP_TASKS"
+class_name = "McpTaskDO"
+
+[[durable_objects.bindings]]
+name = "MCP_IDEMPOTENCY"
+class_name = "McpIdempotencyDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["McpTaskDO", "McpIdempotencyDO"]

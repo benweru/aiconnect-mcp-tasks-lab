@@ -1,0 +1,19 @@
+{
+  "name": "@mcp-tasks-lab/worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./core": "./src/mcpCore.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "wrangler deploy --config ../wrangler.toml --dry-run --outdir dist",
+    "dev": "wrangler dev --config ../wrangler.toml --port 8787"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260405.1",
+    "wrangler": "^4.14.0"
+  }
+}
