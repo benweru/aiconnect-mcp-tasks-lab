@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AiConnect, isToolError } from '@tensorpass/aiconnect';
 import { McpToolSource } from '@tensorpass/aiconnect/mcp';
 import {
@@ -8,8 +8,45 @@ import {
   type AiModuleHandle,
 } from '@tensorpass/aiconnect-react';
 import type { FaultMode, ProtocolVersion } from '../../worker/src/types.ts';
+import {
+  createInitialMatrixRows,
+  formatMatrixReproMarkdown,
+  runBrowserFaultMatrix,
+  type BrowserMatrixRow,
+} from './lib/matrixRunner.ts';
 import { createTracingFetch } from './lib/tracingFetch.ts';
 import { useWireLog, wireLogStore } from './store/wireLogStore.ts';
+
+const PENDING_RESUME_KEY = 'mcp-tasks-lab:pending-resume';
+
+interface PendingResumeInfo {
+  conversationId: string;
+  callId: string;
+  protocol: ProtocolVersion;
+  startedAt: number;
+}
+
+function readPendingResume(): PendingResumeInfo | null {
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_RESUME_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as PendingResumeInfo;
+  } catch {
+    return null;
+  }
+}
+
+function writePendingResume(info: PendingResumeInfo | null) {
+  try {
+    if (info === null) {
+      window.sessionStorage.removeItem(PENDING_RESUME_KEY);
+    } else {
+      window.sessionStorage.setItem(PENDING_RESUME_KEY, JSON.stringify(info));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 const FAULT_OPTIONS: ReadonlyArray<{
   mode: FaultMode;
@@ -73,6 +110,11 @@ export function App() {
   const [probeBusy, setProbeBusy] = useState(false);
   const [probeOutput, setProbeOutput] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [rightTab, setRightTab] = useState<'timeline' | 'matrix'>('timeline');
+  const [matrixRows, setMatrixRows] = useState<BrowserMatrixRow[]>(createInitialMatrixRows);
+  const [matrixBusy, setMatrixBusy] = useState(false);
+  const [matrixCopied, setMatrixCopied] = useState(false);
+  const [pendingResume, setPendingResume] = useState<PendingResumeInfo | null>(null);
 
   const faultModeRef = useRef<FaultMode>(faultMode);
   faultModeRef.current = faultMode;
@@ -82,6 +124,11 @@ export function App() {
 
   const chatRef = useRef<AiModuleHandle | null>(null);
   const probeAbortRef = useRef<AbortController | null>(null);
+  const matrixAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    setPendingResume(readPendingResume());
+  }, []);
 
   const wireLog = useWireLog();
 
@@ -207,6 +254,156 @@ export function App() {
 
   const cancelActiveProbe = () => {
     probeAbortRef.current?.abort();
+  };
+
+  const startResumableAudit = async () => {
+    const snapshotProtocol = protocol;
+    const conversationId = `conv_${crypto.randomUUID().slice(0, 8)}`;
+    const callId = `call_${crypto.randomUUID().slice(0, 8)}`;
+    const info: PendingResumeInfo = {
+      conversationId,
+      callId,
+      protocol: snapshotProtocol,
+      startedAt: Date.now(),
+    };
+    writePendingResume(info);
+    setPendingResume(info);
+
+    const base =
+      typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8787';
+    const probeSource = new McpToolSource(
+      `${base}/mcp?protocol=${snapshotProtocol}`,
+      'aiconnect-mcp-tasks-resume',
+      {
+        fetch: createTracingFetch({
+          protocol: snapshotProtocol,
+          getFaultMode: () => 'healthy',
+          getIdempotencyKey: () => idempotencyKeyRef.current,
+          durationMs: 12_000,
+          ttlMs: 60_000,
+          store: wireLogStore,
+        }),
+        announce: false,
+      },
+    );
+
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
+    setProbeBusy(true);
+    setProbeOutput(
+      `Started 12s resumable audit (${snapshotProtocol}, callId=${callId}). Click "Reload Page" or "Simulate Leave + Resume" while working!`,
+    );
+
+    try {
+      await probeSource.listTools({ signal: controller.signal });
+      const result = await probeSource.callTool(
+        'run_compliance_audit',
+        { target: 'prod-reload-eu' },
+        { signal: controller.signal, conversationId, callId },
+      );
+      writePendingResume(null);
+      setPendingResume(null);
+      setProbeOutput(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
+    } catch (error) {
+      if (controller.signal.aborted && controller.signal.reason === 'tab-unloaded') {
+        setProbeOutput(
+          `Simulated tab leave (non-AbortError) — task left running on McpTaskDO and TaskRecord kept in sessionStorage.`,
+        );
+      } else {
+        setProbeOutput(
+          `Stopped: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    } finally {
+      probeAbortRef.current = null;
+      setProbeBusy(false);
+    }
+  };
+
+  const resumePendingTask = async (overrideInfo?: PendingResumeInfo) => {
+    const info = overrideInfo ?? pendingResume ?? readPendingResume();
+    if (!info) return;
+    const base =
+      typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8787';
+    const freshSource = new McpToolSource(
+      `${base}/mcp?protocol=${info.protocol}`,
+      'aiconnect-mcp-tasks-resume',
+      {
+        fetch: createTracingFetch({
+          protocol: info.protocol,
+          getFaultMode: () => 'healthy',
+          getIdempotencyKey: () => idempotencyKeyRef.current,
+          store: wireLogStore,
+        }),
+        announce: false,
+      },
+    );
+
+    setProbeBusy(true);
+    setProbeOutput(
+      `Resuming callId=${info.callId} on a fresh McpToolSource (${info.protocol}) via source.resume() — 0 tools/call...`,
+    );
+    try {
+      const resumed = freshSource.resume('run_compliance_audit', info.callId, {
+        conversationId: info.conversationId,
+      });
+      if (resumed === null) {
+        setProbeOutput(
+          `TaskRecord had no pending entry for callId=${info.callId} (may have already completed).`,
+        );
+        writePendingResume(null);
+        setPendingResume(null);
+        return;
+      }
+      const result = await resumed;
+      writePendingResume(null);
+      setPendingResume(null);
+      setProbeOutput(
+        `Resumed cleanly with 0 tools/call:\n${typeof result === 'string' ? result : JSON.stringify(result, null, 2)}`,
+      );
+    } catch (error) {
+      setProbeOutput(
+        `Resume error: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      setProbeBusy(false);
+    }
+  };
+
+  const simulateLeaveAndResume = async () => {
+    const info = pendingResume ?? readPendingResume();
+    if (!info) return;
+    // Non-AbortError reason leaves task running on server and keeps TaskRecord in sessionStorage.
+    probeAbortRef.current?.abort('tab-unloaded');
+    await new Promise((r) => setTimeout(r, 120));
+    await resumePendingTask(info);
+  };
+
+  const runFullMatrix = async () => {
+    setRightTab('matrix');
+    const controller = new AbortController();
+    matrixAbortRef.current = controller;
+    setMatrixBusy(true);
+    try {
+      const base =
+        typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8787';
+      await runBrowserFaultMatrix(base, setMatrixRows, controller.signal);
+    } finally {
+      matrixAbortRef.current = null;
+      setMatrixBusy(false);
+    }
+  };
+
+  const copyMatrixMarkdown = async () => {
+    const base =
+      typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8787';
+    try {
+      await navigator.clipboard.writeText(formatMatrixReproMarkdown(matrixRows, base));
+      setMatrixCopied(true);
+      setTimeout(() => setMatrixCopied(false), 1500);
+    } catch {
+      // Clipboard unavailable
+    }
   };
 
   const copyWireLog = async () => {
@@ -412,6 +609,54 @@ export function App() {
                   </button>
                 </div>
 
+                <div className="fieldset" style={{ marginTop: 10 }}>
+                  <div className="fieldset-legend">
+                    Page-Reload Survival (<code>McpToolSource.resume()</code>)
+                  </div>
+                  <div className="btn-row">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={probeBusy}
+                      onClick={() => void startResumableAudit()}
+                    >
+                      Start 12s Resumable Audit
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={!pendingResume}
+                      onClick={() => window.location.reload()}
+                    >
+                      Reload Page
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={!pendingResume}
+                      onClick={() => void simulateLeaveAndResume()}
+                    >
+                      Simulate Leave + Resume
+                    </button>
+                  </div>
+                  {pendingResume && (
+                    <div className="resume-banner">
+                      <span>
+                        Pending <code>TaskRecord</code> in <code>sessionStorage</code>:{' '}
+                        <code>{pendingResume.callId}</code> ({pendingResume.protocol})
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={probeBusy}
+                        onClick={() => void resumePendingTask()}
+                      >
+                        Resume Pending Task
+                      </button>
+                    </div>
+                  )}
+                </div>
+
                 {probeOutput !== null && (
                   <pre className="probe-result" aria-live="polite">
                     {probeOutput}
@@ -454,35 +699,118 @@ export function App() {
             </div>
           </section>
 
-          {/* Right pane: Live JSON-RPC & Task Recovery Timeline */}
-          <section className="pane" aria-label="Live JSON-RPC wire timeline">
+          {/* Right pane: Live JSON-RPC Timeline + In-Browser 5x2 Matrix Runner */}
+          <section className="pane" aria-label="Live JSON-RPC wire timeline and matrix">
             <div className="card">
               <div className="card-header">
-                <h2 className="card-title">Live JSON-RPC &amp; Task Recovery Timeline</h2>
-                <div className="btn-row">
+                <div className="tab-bar" role="tablist" aria-label="Inspector view">
                   <button
                     type="button"
-                    className="btn"
-                    disabled={wireLog.events.length === 0}
-                    onClick={() => void copyWireLog()}
+                    role="tab"
+                    className="tab-btn"
+                    aria-selected={rightTab === 'timeline'}
+                    onClick={() => setRightTab('timeline')}
                   >
-                    {copied ? 'Copied JSON' : 'Copy JSON'}
+                    Wire Timeline ({wireLog.events.length})
                   </button>
                   <button
                     type="button"
-                    className="btn"
-                    disabled={wireLog.events.length === 0}
-                    onClick={() => {
-                      wireLogStore.clear();
-                      setProbeOutput(null);
-                    }}
+                    role="tab"
+                    className="tab-btn"
+                    aria-selected={rightTab === 'matrix'}
+                    onClick={() => setRightTab('matrix')}
                   >
-                    Clear
+                    5×2 Matrix Runner
                   </button>
                 </div>
+                {rightTab === 'timeline' ? (
+                  <div className="btn-row">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={wireLog.events.length === 0}
+                      onClick={() => void copyWireLog()}
+                    >
+                      {copied ? 'Copied JSON' : 'Copy JSON'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={wireLog.events.length === 0}
+                      onClick={() => {
+                        wireLogStore.clear();
+                        setProbeOutput(null);
+                      }}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                ) : (
+                  <div className="btn-row">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={matrixBusy}
+                      onClick={() => void runFullMatrix()}
+                    >
+                      {matrixBusy ? 'Running 5×2...' : 'Run Full 5×2 Matrix'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={matrixRows.every((r) => r.status === 'pending')}
+                      onClick={() => void copyMatrixMarkdown()}
+                    >
+                      {matrixCopied ? 'Copied Markdown' : 'Copy Markdown Repro'}
+                    </button>
+                  </div>
+                )}
               </div>
 
-              <div className="metrics-grid" aria-live="polite">
+              {rightTab === 'matrix' ? (
+                <div className="matrix-table-wrap">
+                  <table className="matrix-table">
+                    <thead>
+                      <tr>
+                        <th>Protocol</th>
+                        <th>Fault Mode</th>
+                        <th>Status</th>
+                        <th>Faults</th>
+                        <th>Elapsed</th>
+                        <th>Observed Behavior</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {matrixRows.map((row) => (
+                        <tr key={`${row.protocol}-${row.faultMode}`}>
+                          <td>{row.protocol}</td>
+                          <td>{row.faultMode}</td>
+                          <td>
+                            <span
+                              className={
+                                row.status === 'PASS'
+                                  ? 'badge badge-ok'
+                                  : row.status === 'FAIL'
+                                    ? 'badge badge-err'
+                                    : row.status === 'running'
+                                      ? 'badge badge-accent'
+                                      : 'badge'
+                              }
+                            >
+                              {row.status}
+                            </span>
+                          </td>
+                          <td>{row.faultInjectedCount}</td>
+                          <td>{row.elapsedMs !== null ? `${row.elapsedMs}ms` : '—'}</td>
+                          <td>{row.detail}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <>
+                  <div className="metrics-grid" aria-live="polite">
                 <div className="metric-box">
                   <div className="metric-label">Task State</div>
                   <div className="metric-value">
@@ -603,6 +931,8 @@ export function App() {
                   ))
                 )}
               </div>
+                </>
+              )}
             </div>
           </section>
         </main>
