@@ -9,6 +9,12 @@ A live, fault-injecting **MCP Tasks workbench** and **automated resilience matri
 
 ![AI Connect MCP Tasks Lab Workbench — 2026-07-28 cut_sse_on_result recovery](docs/workbench.png)
 
+## What to Try in the Live Demo
+
+1. **Run all 10 scenarios in-browser:** Open the **5×2 Matrix Runner** tab to execute every fault mode across both `2025-11-25` and `2026-07-28` using real `McpToolSource` instances, then copy a GitHub-ready Markdown report.
+2. **Compare `#1586` side by side:** Select `cut_sse_on_result` and click **Probe Audit** on `2025-11-25` (hangs until TTL, then surfaces `INTERRUPTED` in `0.1.27`), then switch to `2026-07-28` to watch `subscriptions/listen` reconnect and complete cleanly.
+3. **Test page-reload survival:** Click **Start 12s Resumable Audit**, then **Reload Page** (or **Simulate Leave + Resume**) to see a fresh `McpToolSource` resume the in-flight task via `source.resume(...)` with `0` extra `tools/call` requests.
+
 ## Problem Statement
 
 Long-running asynchronous MCP Tasks (`run_compliance_audit`, `apply_remediation`) behave differently across the **2025-11-25** legacy protocol (`tasks/result`) and the **2026-07-28** modern tasks extension (`server/discover` + `subscriptions/listen` + `tasks/get`).
@@ -119,6 +125,6 @@ npx wrangler deploy
 ## Workspace Layout
 
 - `worker/` — Streamable HTTP MCP core (`mcpCore.ts`), stateless `taskId`/`idempotencyKey` router (`router.ts`), and Cloudflare Worker + Durable Object entry (`index.ts`).
-- `web/` — Vite + React 19 two-pane workbench (`App.tsx`), SSE-teeing `McpFetch` tracer (`lib/tracingFetch.ts`), and reactive wire-log store (`store/wireLogStore.ts`).
-- `evals/` — Node HTTP/SSE adapter sharing `routeMcpRequest` (`localServer.ts`) and Vitest fault-matrix + idempotency suite (`faultMatrix.test.ts`).
+- `web/` — Vite + React 19 two-pane workbench (`App.tsx`), in-browser 5×2 matrix runner (`lib/matrixRunner.ts`), SSE-teeing `McpFetch` tracer (`lib/tracingFetch.ts`), and reactive wire-log store (`store/wireLogStore.ts`).
+- `evals/` — Node HTTP/SSE adapter sharing `routeMcpRequest` (`localServer.ts`), Vitest fault-matrix + idempotency suite (`faultMatrix.test.ts`), real `wrangler dev` Durable Objects runtime tests (`workerRuntime.test.ts`), and SDK before/after comparison CLI (`runMatrixCli.ts`).
 - `.github/workflows/ci.yml` — Automated typecheck, build (Vite + Wrangler dry-run), and fault-matrix CI workflow.
