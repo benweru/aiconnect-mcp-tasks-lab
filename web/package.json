@@ -1,0 +1,23 @@
+{
+  "name": "@mcp-tasks-lab/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "vite build",
+    "dev": "vite --port 5173"
+  },
+  "dependencies": {
+    "@tensorpass/aiconnect": "0.1.27",
+    "@tensorpass/aiconnect-react": "0.1.27",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "vite": "^6.3.5"
+  }
+}

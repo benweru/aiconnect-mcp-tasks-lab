@@ -1,2 +1,104 @@
-# aiconnect-mcp-tasks-lab
-Live fault-injecting MCP Tasks workbench &amp; resilience matrix for TensorPass AI Connect (2025-11-25 &amp; 2026-07-28 protocols).
+# AI Connect MCP Tasks Lab
+
+A live, fault-injecting **MCP Tasks workbench** and **automated resilience matrix** for [`@tensorpass/aiconnect`](https://www.npmjs.com/package/@tensorpass/aiconnect) (`0.1.27`) and [`@tensorpass/aiconnect-react`](https://www.npmjs.com/package/@tensorpass/aiconnect-react) (`0.1.27`, React 19).
+
+## Problem Statement
+
+Long-running asynchronous MCP Tasks (`run_compliance_audit`, `apply_remediation`) behave differently across the **2025-11-25** legacy protocol (`tasks/result`) and the **2026-07-28** modern tasks extension (`server/discover` + `subscriptions/listen` + `tasks/get`).
+
+Specifically, in `@tensorpass/aiconnect@0.1.27` (prior to [tensorpass/aiconnect#1586](https://github.com/tensorpass/aiconnect/issues/1586) / [PR #1645](https://github.com/tensorpass/aiconnect/pull/1645)):
+
+- On **`2025-11-25`**, if the server drops or truncates the SSE stream mid-flight during `tasks/result` (`cut_sse_on_result`), `legacyResult` hangs until `task.ttl` expires and then surfaces `INTERRUPTED` without reconnecting or recovering the completed task. An HTTP `502` on `tasks/result` (`transient_502_on_result`) immediately returns `INTERRUPTED` with no retry.
+- On **`2026-07-28`**, `TaskSubscription` automatically reconnects with exponential backoff on mid-flight SSE drops, HTTP `502` subscription errors, and HTTP `503` poll failures (`drop_first_poll`), completing cleanly without re-invoking `tools/call`.
+
+This repository provides a Cloudflare Worker + Durable Object fault-injecting MCP server, an interactive two-pane React 19 workbench that traces every JSON-RPC frame in real time, and an automated Vitest harness that runs the **real `McpToolSource`** (zero mocked SDK internals) across all **5 fault modes × 2 protocol revisions** plus **cross-session idempotency replay**.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph web [web/ React 19 Workbench]
+    Controls["Protocol + X-Fault-Mode + Scenarios"]
+    Chat["AiConnectProvider + AiChatInline + Direct Probe"]
+    Fetch["tracingFetch (McpFetch + SSE tee)"]
+    Timeline["Live Wire Log & Recovery Timeline"]
+    Controls --> Fetch
+    Chat -->|"McpToolSource(url, name, { fetch, announce: false })"| Fetch
+    Fetch --> Timeline
+  end
+
+  subgraph worker [worker/ Cloudflare Worker + Durable Objects]
+    Router["routeMcpRequest (/mcp, /api/*, CORS)"]
+    TaskDO["McpTaskDO (keyed by taskId)"]
+    IdemDO["McpIdempotencyDO (keyed by idempotencyKey)"]
+    Router -->|"tasks/get, tasks/result, tasks/cancel, subscriptions/listen"| TaskDO
+    Router -->|"apply_remediation claim/replay"| IdemDO
+  end
+
+  subgraph evals [evals/ Vitest Resilience Matrix]
+    Adapter["Node HTTP/SSE Adapter (shared routeMcpRequest)"]
+    Suite["5 Fault Modes x 2 Protocols + Idempotency Replay"]
+    Suite -->|"Real McpToolSource"| Adapter
+    Adapter --> Router
+  end
+
+  Fetch -->|"POST JSON-RPC + SSE"| Router
+```
+
+### Design Highlights
+
+- **Stateless `taskId` & `idempotencyKey` DO Routing:** `2026-07-28` `TaskChannel` uses stateless framing without `Mcp-Session-Id`. Routing task RPCs (`tasks/get`, `tasks/result`, `tasks/cancel`, `subscriptions/listen`) directly by `taskId` guarantees every follow-up reaches the exact `McpTaskDO` holding that task. Routing `apply_remediation` idempotency claims by `idempotencyKey` guarantees cross-session at-most-once execution (`executedCount === 1`) and rejects parameter mismatches (`-32602`).
+- **Eviction-Safe Task Lifecycle:** Task status (`working` → `completed` / `cancelled`) is derived from persisted timestamps (`createdAt`, `durationMs`, `cancelledAt`) in Durable Object storage rather than fragile in-memory timers.
+- **Unbuffered SSE Tracing:** `web/src/lib/tracingFetch.ts` taps SSE streams through a zero-buffering `TransformStream` pass-through so `McpToolSource` receives `subscriptions/listen` acknowledgements and progress frames immediately while the UI streams each frame into the right-hand timeline.
+
+## Verified Resilience Matrix (`@tensorpass/aiconnect@0.1.27`)
+
+Actual output from running `npm test` against real `McpToolSource` (`evals/src/faultMatrix.test.ts`):
+
+| Protocol | Fault Mode | Faults Injected | `tools/call` | Executed | Observed Outcome (`@tensorpass/aiconnect@0.1.27`) | Elapsed |
+| --- | --- | ---: | ---: | ---: | --- | ---: |
+| `2025-11-25` | `healthy` | 0 | 1 | 1 | PASS — completed cleanly | 378ms |
+| `2025-11-25` | `cut_sse_on_result` | 1 | 1 | 1 | FAIL (0.1.27 #1586) — hung until TTL, then INTERRUPTED | 1814ms |
+| `2025-11-25` | `transient_502_on_result` | 1 | 1 | 1 | FAIL (0.1.27) — immediate INTERRUPTED on 502 (no retry) | 12ms |
+| `2025-11-25` | `drop_first_poll` | 0 | 1 | 1 | N/A — not exercised (2025-11-25 skips tasks/get) | 307ms |
+| `2025-11-25` | `slow_for_cancel` | 0 | 1 | 1 | PASS — tasks/cancel sent, server status=cancelled | 17ms |
+| `2026-07-28` | `healthy` | 0 | 1 | 1 | PASS — completed via subscriptions/listen | 434ms |
+| `2026-07-28` | `cut_sse_on_result` | 1 | 1 | 1 | PASS — reconnected (2 listen attempts) | 919ms |
+| `2026-07-28` | `transient_502_on_result` | 1 | 1 | 1 | PASS — recovered after 502 (2 listen attempts) | 508ms |
+| `2026-07-28` | `drop_first_poll` | 1 | 1 | 1 | PASS — recovered after 503 poll (2 polls) | 708ms |
+| `2026-07-28` | `slow_for_cancel` | 0 | 1 | 1 | PASS — tasks/cancel sent, server status=cancelled | 9ms |
+
+> **Note on `2025-11-25` `cut_sse_on_result` & `transient_502_on_result`:** In `0.1.27`, `legacyTasks.js` does not reconnect on a dropped SSE stream or HTTP 502 on `tasks/result`, reproducing `tensorpass/aiconnect#1586`. Once PR `#1645` lands, both cells flip to recovery without changing the server or test harness.
+> **Idempotency & Concurrency:** Verified across **two concurrent independent `McpToolSource` instances** (`2026-07-28` and `2025-11-25`) sharing an `idempotencyKey`: strictly one first execution (`executedCount: 1, replayed: false`) and one replay (`executedCount: 1, replayed: true`) with the identical `receiptId`; mismatched arguments return `-32602`; cancelled remediations do not replay as `applied`.
+
+## Local Development
+
+```bash
+npm install
+
+# Run full verification suite
+npm run typecheck
+npm run build
+npm test
+
+# Start Worker (port 8787) + Vite workbench (port 5173) together
+npm run dev
+```
+
+Open `http://localhost:5173`. You can either connect an AI Wallet / OpenRouter model inside **Embedded AI Connect Chat** or use the **Direct `McpToolSource` Probe** buttons to drive every protocol and fault mode immediately.
+
+## Cloudflare Workers Deployment
+
+`wrangler.toml` configures the Worker entry (`worker/src/index.ts`), Durable Objects (`McpTaskDO` and `McpIdempotencyDO` with SQLite migrations), and static asset serving (`web/dist`) with Worker-first routing for `/mcp` and `/api/*`:
+
+```bash
+npm run build
+npx wrangler deploy
+```
+
+## Workspace Layout
+
+- `worker/` — Streamable HTTP MCP core (`mcpCore.ts`), stateless `taskId`/`idempotencyKey` router (`router.ts`), and Cloudflare Worker + Durable Object entry (`index.ts`).
+- `web/` — Vite + React 19 two-pane workbench (`App.tsx`), SSE-teeing `McpFetch` tracer (`lib/tracingFetch.ts`), and reactive wire-log store (`store/wireLogStore.ts`).
+- `evals/` — Node HTTP/SSE adapter sharing `routeMcpRequest` (`localServer.ts`) and Vitest fault-matrix + idempotency suite (`faultMatrix.test.ts`).
+- `.github/workflows/ci.yml` — Automated typecheck, build (Vite + Wrangler dry-run), and fault-matrix CI workflow.
