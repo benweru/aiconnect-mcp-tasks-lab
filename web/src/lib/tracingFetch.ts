@@ -6,6 +6,8 @@ export interface TracingFetchOptions {
   protocol: ProtocolVersion;
   getFaultMode: () => FaultMode;
   getIdempotencyKey: () => string;
+  durationMs?: number;
+  ttlMs?: number;
   onTaskCreated?: (taskId: string) => void;
   onCancelState?: (state: 'dispatched' | 'confirmed') => void;
   store: WireLogStore;
@@ -175,6 +177,12 @@ export function createTracingFetch(options: TracingFetchOptions): McpFetch {
     const parsed = parseRpcRequest(init?.body);
     const headers = new Headers(init?.headers);
     headers.set('X-Fault-Mode', faultMode);
+    if (options.durationMs !== undefined) {
+      headers.set('X-Task-Duration-Ms', String(options.durationMs));
+    }
+    if (options.ttlMs !== undefined) {
+      headers.set('X-Task-Ttl-Ms', String(options.ttlMs));
+    }
 
     let idempotencyKey: string | null = null;
     if (parsed.method === 'tools/call' && parsed.toolName === 'apply_remediation') {

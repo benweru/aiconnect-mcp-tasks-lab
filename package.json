@@ -12,6 +12,8 @@
     "typecheck": "npm run typecheck --workspace=worker && npm run typecheck --workspace=web && npm run typecheck --workspace=evals",
     "build": "npm run build --workspace=web && npm run build --workspace=worker",
     "test": "npm run test --workspace=evals",
+    "eval:matrix": "node evals/src/runMatrixCli.ts",
+    "eval:compare": "node evals/src/runMatrixCli.ts compare",
     "dev:worker": "npm run dev --workspace=worker",
     "dev:web": "npm run dev --workspace=web",
     "dev": "concurrently -n worker,web -c cyan,green \"npm run dev:worker\" \"npm run dev:web\""

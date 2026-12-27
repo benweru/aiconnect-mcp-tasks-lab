@@ -1,6 +1,13 @@
 # AI Connect MCP Tasks Lab
 
+[![CI](https://github.com/benweru/aiconnect-mcp-tasks-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/benweru/aiconnect-mcp-tasks-lab/actions/workflows/ci.yml)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Cloudflare%20Workers-F38020?logo=cloudflare&logoColor=white)](https://aiconnect-mcp-tasks-lab.benweru.workers.dev/)
+
 A live, fault-injecting **MCP Tasks workbench** and **automated resilience matrix** for [`@tensorpass/aiconnect`](https://www.npmjs.com/package/@tensorpass/aiconnect) (`0.1.27`) and [`@tensorpass/aiconnect-react`](https://www.npmjs.com/package/@tensorpass/aiconnect-react) (`0.1.27`, React 19).
+
+**Live Workbench:** [https://aiconnect-mcp-tasks-lab.benweru.workers.dev/](https://aiconnect-mcp-tasks-lab.benweru.workers.dev/)
+
+![AI Connect MCP Tasks Lab Workbench — 2026-07-28 cut_sse_on_result recovery](docs/workbench.png)
 
 ## Problem Statement
 
@@ -50,6 +57,19 @@ flowchart LR
 - **Stateless `taskId` & `idempotencyKey` DO Routing:** `2026-07-28` `TaskChannel` uses stateless framing without `Mcp-Session-Id`. Routing task RPCs (`tasks/get`, `tasks/result`, `tasks/cancel`, `subscriptions/listen`) directly by `taskId` guarantees every follow-up reaches the exact `McpTaskDO` holding that task. Routing `apply_remediation` idempotency claims by `idempotencyKey` guarantees cross-session at-most-once execution (`executedCount === 1`) and rejects parameter mismatches (`-32602`).
 - **Eviction-Safe Task Lifecycle:** Task status (`working` → `completed` / `cancelled`) is derived from persisted timestamps (`createdAt`, `durationMs`, `cancelledAt`) in Durable Object storage rather than fragile in-memory timers.
 - **Unbuffered SSE Tracing:** `web/src/lib/tracingFetch.ts` taps SSE streams through a zero-buffering `TransformStream` pass-through so `McpToolSource` receives `subscriptions/listen` acknowledgements and progress frames immediately while the UI streams each frame into the right-hand timeline.
+- **In-Browser 5×2 Matrix Runner & Markdown Repro Export:** Switch to the **5×2 Matrix Runner** tab in the workbench to execute all 10 scenarios (5 fault modes × 2 protocols) directly in the browser using real `McpToolSource` instances and copy a GitHub-issue-ready Markdown report.
+- **Page-Reload Survival (`McpToolSource.resume()`):** Start a 12s resumable audit in the Direct Probe card, then click **Reload Page** or **Simulate Leave + Resume** (which aborts with a non-`AbortError` reason so `TaskRecord` stays in `sessionStorage` without sending `tasks/cancel`). A fresh `McpToolSource` instance resumes the in-flight task via `source.resume(...)` with **0 `tools/call`** requests.
+
+## SDK Version Before/After Comparison CLI
+
+Snapshot the 10-cell resilience matrix against the currently installed `@tensorpass/aiconnect` version and diff two snapshots (e.g., `0.1.27` vs. a candidate release containing [PR #1645](https://github.com/tensorpass/aiconnect/pull/1645)):
+
+```bash
+npm run eval:matrix -- --out baseline-0.1.27.json
+# upgrade @tensorpass/aiconnect, then:
+npm run eval:matrix -- --out candidate.json
+npm run eval:compare -- baseline-0.1.27.json candidate.json
+```
 
 ## Verified Resilience Matrix (`@tensorpass/aiconnect@0.1.27`)
 

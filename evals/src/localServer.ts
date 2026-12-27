@@ -28,12 +28,13 @@ class InMemoryStorage implements KeyValueStore {
  * finishes reading, matching real DO fetch semantics.)
  */
 class SerializedDoInstance {
+  private readonly handler: (req: Request, storage: KeyValueStore) => Promise<Response>;
   private readonly storage = new InMemoryStorage();
   private tail: Promise<void> = Promise.resolve();
 
-  constructor(
-    private readonly handler: (req: Request, storage: KeyValueStore) => Promise<Response>,
-  ) {}
+  constructor(handler: (req: Request, storage: KeyValueStore) => Promise<Response>) {
+    this.handler = handler;
+  }
 
   fetch(req: Request): Promise<Response> {
     const run = this.tail.then(() => this.handler(req, this.storage));

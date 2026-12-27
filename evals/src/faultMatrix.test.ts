@@ -992,5 +992,90 @@ describe('AI Connect MCP Tasks Lab — Resilience Matrix (@tensorpass/aiconnect@
       expect(inspected.status).toBe('cancelled');
       expect(inspected.executedCount).toBe(0);
     });
+
+    it('resumes an in-flight task after a simulated page reload via McpToolSource.resume() with 0 tools/call', async () => {
+      // Provide an in-memory sessionStorage shim matching browser TaskRecord persistence.
+      const store = new Map<string, string>();
+      const fakeStorage = {
+        get length() {
+          return store.size;
+        },
+        key: (index: number) => Array.from(store.keys())[index] ?? null,
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      };
+      const prevWindow = (globalThis as { window?: unknown }).window;
+      (globalThis as { window?: unknown }).window = { sessionStorage: fakeStorage };
+
+      try {
+        const conversationId = `conv_${crypto.randomUUID()}`;
+        const callId = `call_${crypto.randomUUID()}`;
+        const leaveController = new AbortController();
+        let listenDispatchedResolve!: () => void;
+        const listenDispatched = new Promise<void>((r) => {
+          listenDispatchedResolve = r;
+        });
+
+        const harness1 = createTracedFetch({
+          faultMode: 'healthy',
+          durationMs: 700,
+          ttlMs: 15_000,
+          onMethodDispatched: (m) => {
+            if (m === 'subscriptions/listen') listenDispatchedResolve();
+          },
+        });
+        const source1 = new McpToolSource(
+          `${server.baseUrl}/mcp?protocol=2026-07-28`,
+          'eval-resume-1',
+          { fetch: harness1.tracingFetch, announce: false },
+        );
+        await source1.listTools();
+        const firstCall = source1.callTool(
+          'run_compliance_audit',
+          { target: 'prod-reload-eu' },
+          { signal: leaveController.signal, conversationId, callId },
+        );
+
+        await listenDispatched;
+        // Abort with a non-AbortError reason (simulating page reload / unmount):
+        // TaskRecord keeps the taskId in sessionStorage and does NOT send tasks/cancel.
+        leaveController.abort('tab-unloaded');
+        await expect(firstCall).rejects.toBe('tab-unloaded');
+
+        // Brand-new McpToolSource instance after "reload" resumes with 0 tools/call.
+        const harness2 = createTracedFetch({
+          faultMode: 'healthy',
+          durationMs: 700,
+          ttlMs: 15_000,
+        });
+        const source2 = new McpToolSource(
+          `${server.baseUrl}/mcp?protocol=2026-07-28`,
+          'eval-resume-2',
+          { fetch: harness2.tracingFetch, announce: false },
+        );
+        const resumedPromise = source2.resume('run_compliance_audit', callId, {
+          conversationId,
+        });
+        expect(resumedPromise).not.toBeNull();
+
+        const resumedText = expectTextOutput(await resumedPromise!);
+        expect(isToolError(resumedText)).toBe(false);
+        const parsed = JSON.parse(resumedText) as { target: string; score: number };
+        expect(parsed.target).toBe('prod-reload-eu');
+        expect(parsed.score).toBe(86);
+        expect(harness2.getToolsCallCount()).toBe(0);
+      } finally {
+        if (prevWindow === undefined) {
+          delete (globalThis as { window?: unknown }).window;
+        } else {
+          (globalThis as { window?: unknown }).window = prevWindow;
+        }
+      }
+    });
   });
 });
